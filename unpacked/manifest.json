@@ -2,7 +2,12 @@
   "manifest_version": 3,
   "name": "GuardRail Security",
   "version": "1.6",
+  "description": "Active web-session defense: detects cross-domain data exfiltration, leaked passwords, suspicious background JavaScript, and media-access attempts, with Panic Mode and a persistent blocklist.",
+  "homepage_url": "https://github.com/Philificent/GuardRail",
   "icons": {
+    "16": "icon-16.png",
+    "32": "icon-32.png",
+    "48": "icon-48.png",
     "128": "icon.png"
   },
   "permissions": [
@@ -10,9 +15,7 @@
     "storage",
     "notifications",
     "webRequest",
-    "cookies",
     "webNavigation",
-    "scripting",
     "management",
     "declarativeNetRequest",
     "browsingData"
@@ -22,13 +25,19 @@
   "side_panel": { "default_path": "sidepanel.html" },
   "action": {
     "default_title": "Open GuardRail",
-    "default_icon": "icon.png"
+    "default_icon": {
+      "16": "icon-16.png",
+      "32": "icon-32.png",
+      "48": "icon-48.png",
+      "128": "icon.png"
+    }
   },
   "content_scripts": [
     {
       "matches": ["<all_urls>"],
       "js": ["content.js"],
-      "run_at": "document_start"
+      "run_at": "document_start",
+      "all_frames": true
     }
   ],
   "web_accessible_resources": [

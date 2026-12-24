@@ -43,11 +43,12 @@
 
   <div class="filter-box">
     <input type="text" id="searchInput" placeholder="Search logs..." style="flex:2">
-    <select id="severityFilter" style="flex:1">
-      <option value="all">All</option>
-      <option value="high">High</option>
-      <option value="medium">Med</option>
-    </select>
+            <select id="severityFilter" style="flex:1">
+              <option value="all">All</option>
+              <option value="high">High</option>
+              <option value="medium">Med</option>
+              <option value="low">Low</option>
+            </select>
   </div>
 
   <div class="toggle-group">
@@ -95,6 +96,7 @@
   </div>
 
   <button id="nukeBtn" class="btn nuke">Reset Current Site</button>
+  <button id="nukeConfirmBtn" class="btn nuke" hidden>Confirm: wipe all site data?</button>
   <div id="log"></div>
   <script src="sidepanel.js"></script>
 </body>

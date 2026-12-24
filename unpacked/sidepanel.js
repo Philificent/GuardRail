@@ -48,14 +48,16 @@ function createSafeElement(tag, attributes = {}, textContent = null, children = 
   return el;
 }
 
+// Escapes values for placement inside a Markdown table cell: pipes would
+// split the row, newlines would break it. Other emphasis characters are
+// left alone — inside a table cell they are inert, and escaping them only
+// garbles descriptions.
 function escapeMarkdown(text) {
   if (typeof text !== 'string') return text;
   return text
     .replace(/\\/g, '\\\\')
     .replace(/\|/g, '\\|')
-    .replace(/\n/g, '<br>')
-    .replace(/\r/g, '')
-    .replace(/([*_#\-\[\]`])/g, '\\$1');
+    .replace(/\s*\n\s*/g, ' ');
 }
 
 function render() {
@@ -196,44 +198,54 @@ function formatSpoofProfile(enabled, profile) {
   return `${enabled ? 'Active profile' : 'Profile when enabled'}: User-Agent spoofed to ${activeProfile.userAgent} | ${refererValue}.`;
 }
 
-// Toggles
+// Toggles: background is the single writer. It persists the setting and
+// reapplies DNR rules from stored state; this panel only sends intent.
+// Writing storage here as well would double-apply rules and race the
+// background's serialized storage queue.
 shieldToggle.addEventListener('change', () => {
-  chrome.storage.local.set({shieldEnabled: shieldToggle.checked});
   chrome.runtime.sendMessage({type: "TOGGLE_SHIELD", enabled: shieldToggle.checked});
 });
 
 spoofToggle.addEventListener('change', () => {
-  chrome.storage.local.set({spoofEnabled: spoofToggle.checked});
   chrome.runtime.sendMessage({type: "TOGGLE_SPOOF", enabled: spoofToggle.checked});
 });
 
 jsKillswitchToggle.addEventListener('change', () => {
-  chrome.storage.local.set({jsKillswitchEnabled: jsKillswitchToggle.checked});
   chrome.runtime.sendMessage({type: "TOGGLE_JS_KILLSWITCH", enabled: jsKillswitchToggle.checked});
 });
 
 // Tools
 document.getElementById('whitelistBtn').addEventListener('click', () => {
   chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-    const host = new URL(tabs[0].url).hostname;
-    chrome.storage.local.get({whitelist: []}, (data) => {
-        if (!data.whitelist.includes(host)) {
-            const newList = [...data.whitelist, host];
-            chrome.storage.local.set({whitelist: newList}, () => {
-                alert(`${host} added to trusted sites.`);
-                render();
-            });
-        }
-    });
+    let host;
+    try {
+      host = new URL(tabs[0]?.url || '').hostname;
+    } catch (error) {
+      return;
+    }
+    if (!host) {
+      return;
+    }
+    chrome.runtime.sendMessage({type: "TRUST_SITE", host}, () => render());
   });
 });
 
-document.getElementById('nukeBtn').addEventListener('click', () => {
-  if(confirm("Wipe site data?")) chrome.runtime.sendMessage({type: "WIPE_CURRENT_TAB"});
+const nukeBtn = document.getElementById('nukeBtn');
+const nukeConfirmBtn = document.getElementById('nukeConfirmBtn');
+nukeBtn.addEventListener('click', () => {
+  nukeConfirmBtn.hidden = false;
+  nukeBtn.hidden = true;
+  setStatus('Click "Confirm" to wipe cache, cookies, and local storage for this site.', 'warn');
+  setTimeout(() => { nukeConfirmBtn.hidden = true; nukeBtn.hidden = false; }, 5000);
+});
+nukeConfirmBtn.addEventListener('click', () => {
+  nukeConfirmBtn.hidden = true;
+  nukeBtn.hidden = false;
+  chrome.runtime.sendMessage({type: "WIPE_CURRENT_TAB"});
 });
 
 document.getElementById('clearBtn').addEventListener('click', () => {
-  chrome.storage.local.set({logs: []}, render);
+  chrome.runtime.sendMessage({type: "CLEAR_LOGS"}, () => render());
 });
 
 document.getElementById('addBlocklistBtn').addEventListener('click', async () => {
@@ -244,13 +256,13 @@ document.getElementById('addBlocklistBtn').addEventListener('click', async () =>
 
   const normalized = normalizeDomain(domain);
   if (!normalized) {
-    alert('Invalid domain.');
+    setStatus('Invalid domain.', 'warn');
     return;
   }
   const actionType = currentBlocklist.includes(normalized) ? 'REMOVE_BLOCKLIST_DOMAIN' : 'ADD_BLOCKLIST_DOMAIN';
   const response = await chrome.runtime.sendMessage({ type: actionType, domain: normalized });
   if (!response?.ok) {
-    alert(response?.error || 'Unable to add domain to blocklist.');
+    setStatus(response?.error || 'Unable to update blocklist.', 'warn');
     return;
   }
 
@@ -271,12 +283,27 @@ document.getElementById('manageBlocklistBtn').addEventListener('click', () => {
 document.getElementById('closeBlocklistBtn').addEventListener('click', () => {
   blocklistDrawer.hidden = true;
 });
+// Drawer buttons render into blocklistManagerList, not #log, so they need
+// their own delegation — the #log handler below never sees them.
+blocklistManagerList.addEventListener('click', async (event) => {
+  const button = event.target.closest('button[data-action="remove-managed-domain"]');
+  if (!button?.dataset.domain) {
+    return;
+  }
+  const response = await chrome.runtime.sendMessage({ type: 'REMOVE_BLOCKLIST_DOMAIN', domain: button.dataset.domain });
+  if (!response?.ok) {
+    setStatus(response?.error || 'Unable to remove domain from blocklist.', 'warn');
+    return;
+  }
+  setStatus(`${response.domain} removed from the blacklist.`, 'warn');
+  render();
+});
 
 document.getElementById('bulkAddBlocklistBtn').addEventListener('click', async () => {
   const domains = parseDomains(bulkBlocklistInput.value);
   const response = await chrome.runtime.sendMessage({ type: 'ADD_BLOCKLIST_BULK', domains });
   if (!response?.ok) {
-    alert(response?.error || 'Unable to bulk add domains.');
+    setStatus(response?.error || 'Unable to bulk add domains.', 'warn');
     return;
   }
 
@@ -293,7 +320,7 @@ document.getElementById('bulkAddBlocklistBtn').addEventListener('click', async (
 document.getElementById('exportBtn').addEventListener('click', () => {
   chrome.storage.local.get({logs: []}, (data) => {
     if (data.logs.length === 0) {
-      alert("No logs to export!");
+      setStatus('No logs to export.', 'warn');
       return;
     }
 
@@ -358,7 +385,7 @@ logDiv.addEventListener('click', async (event) => {
     });
     button.classList.remove('busy');
     if (!response?.ok) {
-      alert(response?.error || 'Unable to update blocklist.');
+      setStatus(response?.error || 'Unable to update blocklist.', 'warn');
       return;
     }
     setStatus(
@@ -370,14 +397,5 @@ logDiv.addEventListener('click', async (event) => {
     render();
   }
 
-  if (button.dataset.action === 'remove-managed-domain' && button.dataset.domain) {
-    const response = await chrome.runtime.sendMessage({ type: 'REMOVE_BLOCKLIST_DOMAIN', domain: button.dataset.domain });
-    if (!response?.ok) {
-      alert(response?.error || 'Unable to remove domain from blocklist.');
-      return;
-    }
-    setStatus(`${response.domain} removed from the blacklist.`, 'warn');
-    render();
-  }
 });
 render();

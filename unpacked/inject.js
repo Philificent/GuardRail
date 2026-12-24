@@ -1,6 +1,23 @@
 (function () {
   const state = { jsKillswitchEnabled: true };
+  // Many pages register the same hook (every script, every carousel).
+  // Without dedup the log and notifications flood. Report each distinct
+  // signature once per 30s; the suppression below still applies to every call.
+  const lastReported = new Map();
   const report = (payload) => {
+    const signature = `${payload.kind}:${payload.note || payload.target || ""}:${payload.desc || ""}`;
+    const now = Date.now();
+    if (now - (lastReported.get(signature) || 0) < 30000) {
+      return;
+    }
+    lastReported.set(signature, now);
+    if (lastReported.size > 100) {
+      for (const [key, time] of lastReported) {
+        if (now - time > 60000) {
+          lastReported.delete(key);
+        }
+      }
+    }
     window.postMessage({ type: "GUARDRAIL_JS_EVENT", ...payload }, window.location.origin);
   };
 
@@ -14,23 +31,33 @@
     }
   });
 
-  const originalGUM = navigator.mediaDevices.getUserMedia.bind(
-    navigator.mediaDevices,
-  );
-  navigator.mediaDevices.getUserMedia = async function (c) {
-    window.postMessage({ type: "GUARDRAIL_MEDIA_INTERNAL", constraints: c }, window.location.origin);
-    return originalGUM(c);
-  };
+  // mediaDevices is undefined on insecure contexts and getUserMedia may be
+  // missing entirely; guard so the rest of the killswitch still installs.
+  if (navigator.mediaDevices?.getUserMedia) {
+    const originalGUM = navigator.mediaDevices.getUserMedia.bind(
+      navigator.mediaDevices,
+    );
+    navigator.mediaDevices.getUserMedia = async function (c) {
+      window.postMessage({ type: "GUARDRAIL_MEDIA_INTERNAL", constraints: c }, window.location.origin);
+      return originalGUM(c);
+    };
+  }
 
   const originalAddEventListener = EventTarget.prototype.addEventListener;
   EventTarget.prototype.addEventListener = function (type, listener, options) {
-    if (typeof type === "string" && ["beforeunload", "unload", "pagehide"].includes(type)) {
+    // Only intercept registrations on window/document: addEventListener on
+    // arbitrary elements (buttons, inputs) with these names is harmless.
+    if (
+      typeof type === "string" &&
+      ["beforeunload", "unload", "pagehide"].includes(type) &&
+      (this === window || this === document)
+    ) {
       report({
         severity: "medium",
         title: "Unload Hook Registered",
         desc: `The page registered a ${type} handler.`,
         kind: "unload-hook",
-        note: "Unload hooks are often used for pop-unders, tracking beacons, or exit interception.",
+        note: type,
       });
       if (state.jsKillswitchEnabled && (type === "beforeunload" || type === "unload")) {
         return;
@@ -48,6 +75,7 @@
         title: "Background Timer",
         desc: `A repeating timer was registered for ${timeout}ms.`,
         kind: "background-timer",
+        note: String(timeout),
       });
       if (state.jsKillswitchEnabled && document.hidden) {
         return 0;
@@ -60,12 +88,18 @@
   if (typeof window.requestIdleCallback === "function") {
     const originalIdleCallback = window.requestIdleCallback.bind(window);
     window.requestIdleCallback = function (callback, options) {
-      report({
-        severity: "low",
-        title: "Idle Callback Registered",
-        desc: "The page scheduled background work with requestIdleCallback.",
-        kind: "idle-work",
-      });
+      // Idle callbacks are legitimate (deferred work). Report only when
+      // the tab is hidden, where they are more likely to be background
+      // activity; suppression still applies whenever enabled.
+      if (document.hidden) {
+        report({
+          severity: "low",
+          title: "Idle Callback Registered",
+          desc: "The page scheduled background work with requestIdleCallback while hidden.",
+          kind: "idle-work",
+          note: "hidden",
+        });
+      }
       if (state.jsKillswitchEnabled) {
         return 0;
       }
@@ -115,12 +149,25 @@
     });
   }
 
+  // Track already-reported elements so re-scans (every mutation) do not
+  // re-report the same element; the pause below still runs every time.
+  const reportedMedia = new WeakSet();
   const observeMedia = () => {
     const mediaElements = document.querySelectorAll("video, audio");
     mediaElements.forEach((media) => {
-      const isHidden = media.hidden || media.offsetParent === null || media.muted || media.volume === 0;
+      // Hidden means actually not rendered (display:none, hidden attr, or
+      // detached), not merely muted or at zero volume — muted autoplay
+      // videos are normal on the web.
+      const isHidden =
+        media.hidden ||
+        media.getAttribute("aria-hidden") === "true" ||
+        (media.offsetParent === null && !media.getClientRects().length);
       const hasAutoplay = media.autoplay || media.hasAttribute("autoplay");
-      if (hasAutoplay && isHidden) {
+      if (!(hasAutoplay && isHidden)) {
+        return;
+      }
+      if (!reportedMedia.has(media)) {
+        reportedMedia.add(media);
         report({
           severity: "medium",
           title: "Hidden Background Media",
@@ -128,16 +175,29 @@
           kind: "background-media",
           note: media.currentSrc || media.src || null,
         });
-        if (state.jsKillswitchEnabled) {
-          media.pause?.();
-          media.removeAttribute("autoplay");
-        }
+      }
+      if (state.jsKillswitchEnabled) {
+        media.pause?.();
+        media.removeAttribute("autoplay");
       }
     });
   };
 
-  const observer = new MutationObserver(() => observeMedia());
+  // Mutations fire constantly on live pages; coalesce bursts into one scan.
+  let mediaScanPending = false;
+  const scheduleMediaScan = () => {
+    if (mediaScanPending) {
+      return;
+    }
+    mediaScanPending = true;
+    setTimeout(() => {
+      mediaScanPending = false;
+      observeMedia();
+    }, 500);
+  };
+
+  const observer = new MutationObserver(scheduleMediaScan);
   observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true });
-  document.addEventListener("visibilitychange", observeMedia, true);
+  document.addEventListener("visibilitychange", scheduleMediaScan, true);
   setTimeout(observeMedia, 1500);
 })();

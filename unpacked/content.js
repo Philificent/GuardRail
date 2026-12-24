@@ -11,30 +11,54 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
 });
 
 // 1. Password Leak Checker (HIBP k-Anonymity)
-document.addEventListener('blur', async (e) => {
-    if (e.target.type === 'password' && e.target.value.length > 0) {
-        const pass = e.target.value;
-        const msgUint8 = new TextEncoder().encode(pass);
-        const hashBuffer = await crypto.subtle.digest('SHA-1', msgUint8);
-        const hashArray = Array.from(new Uint8Array(hashBuffer));
-        const hashHex = hashArray.map(b => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+// Keyed by hash, not plaintext: a password blurred repeatedly (autofill,
+// password managers, re-focus) triggers one lookup, not one per blur.
+const hibpCheckedHashes = new Set();
+const hibpInFlight = new Set();
+let hibpAbort = null;
 
-        const prefix = hashHex.substring(0, 5);
-        const suffix = hashHex.substring(5);
-
-        try {
-            const response = await fetch(`https://api.pwnedpasswords.com/range/${prefix}`);
-            const body = await response.text();
-            if (body.includes(suffix)) {
-                chrome.runtime.sendMessage({
-                    type: "LOG_EVENT", severity: "high",
-                    title: "Leaked Password", desc: "This password was found in a known data breach!",
-                    details: { kind: 'password-breach' }
-                });
-            }
-        } catch (err) {
-            // Silently fail in production
+async function checkPasswordLeak(pass) {
+    if (typeof crypto === 'undefined' || !crypto.subtle || typeof TextEncoder === 'undefined') {
+        return;
+    }
+    let hashHex;
+    try {
+        const hashBuffer = await crypto.subtle.digest('SHA-1', new TextEncoder().encode(pass));
+        hashHex = Array.from(new Uint8Array(hashBuffer))
+            .map(b => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+    } catch (error) {
+        return;
+    }
+    if (hibpCheckedHashes.has(hashHex) || hibpInFlight.has(hashHex)) {
+        return;
+    }
+    hibpInFlight.add(hashHex);
+    hibpAbort?.abort();
+    hibpAbort = new AbortController();
+    try {
+        const response = await fetch(`https://api.pwnedpasswords.com/range/${hashHex.substring(0, 5)}`, {
+            signal: hibpAbort.signal
+        });
+        const body = await response.text();
+        hibpCheckedHashes.add(hashHex);
+        if (body.includes(hashHex.substring(5))) {
+            chrome.runtime.sendMessage({
+                type: "LOG_EVENT", severity: "high",
+                title: "Leaked Password", desc: "This password was found in a known data breach!",
+                details: { kind: 'password-breach' }
+            });
         }
+    } catch (err) {
+        // Aborted or network failure: the hash stays unchecked so a later
+        // blur retries instead of silently never checking this password.
+    } finally {
+        hibpInFlight.delete(hashHex);
+    }
+}
+
+document.addEventListener('blur', (e) => {
+    if (e.target?.type === 'password' && e.target.value.length > 0) {
+        checkPasswordLeak(e.target.value);
     }
 }, true);
 

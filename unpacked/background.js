@@ -5,11 +5,63 @@ const CORE_RULE_IDS = {
 const BLOCKLIST_RULE_BASE = 1000;
 const MAX_LOGS = 100;
 const MAX_PREVIEW = 1200;
-const navigationHistory = {};
 const SPOOF_PROFILE = {
   userAgent: "Mozilla/5.0 (Windows NT 10.0; rv:109.0) Gecko/20100101 Firefox/115.0",
   referer: "removed",
 };
+
+// Serialization: every read-modify-write of background-owned storage keys
+// (logs, blocklist, whitelist) and every declarativeNetRequest mutation
+// runs through a promise chain, so concurrent events, toggles, and
+// blocklist edits cannot interleave a stale read and clobber each other.
+let storageChain = Promise.resolve();
+function enqueueStorageWork(task) {
+  const result = storageChain.then(task, task);
+  storageChain = result.catch(() => {});
+  return result;
+}
+
+let ruleChain = Promise.resolve();
+function enqueueRuleWork(task) {
+  const result = ruleChain.then(task, task);
+  ruleChain = result.catch(() => {});
+  return result;
+}
+
+// storage.session survives service-worker restarts (unlike an in-memory
+// map), so the current-site lookup still works for requests arriving right
+// after the worker wakes. Cleared automatically when the browser exits.
+async function setNavigationHistory(tabId, hostname) {
+  await chrome.storage.session.set({ [`nav_${tabId}`]: hostname });
+}
+
+async function getNavigationHistory(tabId) {
+  const data = await chrome.storage.session.get(`nav_${tabId}`);
+  return data[`nav_${tabId}`] || null;
+}
+
+async function clearNavigationHistory(tabId) {
+  await chrome.storage.session.remove(`nav_${tabId}`);
+}
+
+// Repeated identical cross-domain requests (e.g. a tracker beacon firing
+// per page view) should produce one alert, not one notification each.
+const recentExfiltrationAlerts = new Map();
+function shouldAlertExfiltration(key) {
+  const now = Date.now();
+  if (now - (recentExfiltrationAlerts.get(key) || 0) < 30000) {
+    return false;
+  }
+  recentExfiltrationAlerts.set(key, now);
+  if (recentExfiltrationAlerts.size > 200) {
+    for (const [entryKey, entryTime] of recentExfiltrationAlerts) {
+      if (now - entryTime > 60000) {
+        recentExfiltrationAlerts.delete(entryKey);
+      }
+    }
+  }
+  return true;
+}
 
 chrome.runtime.onInstalled.addListener(() => {
   reapplySettings();
@@ -31,16 +83,16 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
   }
 
   if (changes.shieldEnabled || changes.whitelist || changes.blocklist) {
-    chrome.storage.local.get(
-      { shieldEnabled: false, whitelist: [], blocklist: [] },
-      ({ shieldEnabled, whitelist, blocklist }) => {
-        toggleKillSwitch(shieldEnabled, whitelist, blocklist);
-      },
-    );
+    chrome.storage.local
+      .get({ shieldEnabled: false, whitelist: [], blocklist: [] })
+      .then(({ shieldEnabled, whitelist, blocklist }) =>
+        toggleKillSwitch(shieldEnabled, whitelist, blocklist),
+      )
+      .catch(() => {});
   }
 
   if (changes.spoofEnabled) {
-    toggleSpoofing(Boolean(changes.spoofEnabled.newValue));
+    toggleSpoofing(Boolean(changes.spoofEnabled.newValue)).catch(() => {});
   }
 });
 
@@ -50,14 +102,14 @@ chrome.webNavigation.onCommitted.addListener((details) => {
   }
 
   try {
-    navigationHistory[details.tabId] = new URL(details.url).hostname;
+    setNavigationHistory(details.tabId, new URL(details.url).hostname);
   } catch (error) {
-    delete navigationHistory[details.tabId];
+    clearNavigationHistory(details.tabId);
   }
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  delete navigationHistory[tabId];
+  clearNavigationHistory(tabId);
 });
 
 chrome.webRequest.onBeforeRequest.addListener(
@@ -65,6 +117,7 @@ chrome.webRequest.onBeforeRequest.addListener(
     handlePotentialExfiltration(details);
   },
   { urls: ["<all_urls>"] },
+  ["requestBody"],
 );
 
 async function handlePotentialExfiltration(details) {
@@ -72,7 +125,7 @@ async function handlePotentialExfiltration(details) {
       return;
     }
 
-    const currentHost = navigationHistory[details.tabId];
+    const currentHost = await getNavigationHistory(details.tabId);
     if (!currentHost) {
       return;
     }
@@ -90,6 +143,10 @@ async function handlePotentialExfiltration(details) {
     }
 
     if (!isCrossDomain(currentHost, targetHost)) {
+      return;
+    }
+
+    if (!shouldAlertExfiltration(`${currentHost}->${targetHost}`)) {
       return;
     }
 
@@ -126,6 +183,9 @@ async function handlePotentialExfiltration(details) {
         extensionName: extensionContext?.name || null,
         blocked: wasBlocked,
         query: parsedUrl.search ? "[REDACTED]" : "",
+        // Only populated for POST/form traffic, where the body is in fact
+        // the exfiltrated data. Empty string for GETs.
+        payloadPreview: buildPayloadPreview(details),
       },
     };
 
@@ -133,6 +193,12 @@ async function handlePotentialExfiltration(details) {
 }
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+  if (!request || typeof request.type !== "string") {
+    return false;
+  }
+
+  // Content scripts (and the injected page, via content.js) report detections.
+  // Ingestion only: no state beyond the log is mutated here.
   if (request.type === "LOG_EVENT") {
     persistEvent({
       severity: request.severity,
@@ -145,57 +211,47 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return false;
   }
 
-  if (request.type === "TOGGLE_SHIELD") {
-    chrome.storage.local.set({ shieldEnabled: request.enabled });
+  // State-mutating actions are only accepted from extension-internal pages
+  // (the side panel). Content scripts and web pages are rejected, so a
+  // compromised page cannot toggle Panic Mode, wipe a tab, or edit the
+  // blocklist. Toggles write storage only; the storage.onChanged listener
+  // reapplies declarativeNetRequest rules from the stored whitelist and
+  // blocklist, so rules are never rebuilt from a partial payload.
+  if (!isInternalSender(sender)) {
     return false;
   }
 
-  if (request.type === "TOGGLE_SPOOF") {
-    chrome.storage.local.set({ spoofEnabled: request.enabled });
-    return false;
+  switch (request.type) {
+    case "TOGGLE_SHIELD":
+      chrome.storage.local.set({ shieldEnabled: Boolean(request.enabled) });
+      return false;
+    case "TOGGLE_SPOOF":
+      chrome.storage.local.set({ spoofEnabled: Boolean(request.enabled) });
+      return false;
+    case "TOGGLE_JS_KILLSWITCH":
+      chrome.storage.local.set({ jsKillswitchEnabled: Boolean(request.enabled) });
+      return false;
+    case "WIPE_CURRENT_TAB":
+      nukeSite();
+      return false;
+    case "CLEAR_LOGS":
+      clearLogs();
+      return false;
+    case "TRUST_SITE":
+      trustSite(request.host);
+      return false;
+    case "ADD_BLOCKLIST_DOMAIN":
+      addDomainToBlocklist(request.domain).then((result) => sendResponse(result));
+      return true;
+    case "REMOVE_BLOCKLIST_DOMAIN":
+      removeDomainFromBlocklist(request.domain).then((result) => sendResponse(result));
+      return true;
+    case "ADD_BLOCKLIST_BULK":
+      addDomainsToBlocklist(request.domains).then((result) => sendResponse(result));
+      return true;
+    default:
+      return false;
   }
-
-  if (request.type === "TOGGLE_JS_KILLSWITCH") {
-    chrome.storage.local.set({ jsKillswitchEnabled: request.enabled });
-    return false;
-  }
-
-  if (request.type === "WIPE_CURRENT_TAB") {
-    nukeSite();
-    return false;
-  }
-
-  if (request.type === "ADD_BLOCKLIST_DOMAIN") {
-    addDomainToBlocklist(request.domain).then((result) => sendResponse(result));
-    return true;
-  }
-
-  if (request.type === "REMOVE_BLOCKLIST_DOMAIN") {
-    removeDomainFromBlocklist(request.domain).then((result) => sendResponse(result));
-    return true;
-  }
-
-  if (request.type === "ADD_BLOCKLIST_BULK") {
-    addDomainsToBlocklist(request.domains).then((result) => sendResponse(result));
-    return true;
-  }
-
-  if (request.type === "GET_SETTINGS") {
-    chrome.storage.local.get(
-      {
-        shieldEnabled: false,
-        spoofEnabled: false,
-        jsKillswitchEnabled: true,
-        whitelist: [],
-        blocklist: [],
-        spoofProfile: SPOOF_PROFILE,
-      },
-      (settings) => sendResponse(settings),
-    );
-    return true;
-  }
-
-  return false;
 });
 
 chrome.notifications.onButtonClicked.addListener((notificationId, buttonIndex) => {
@@ -228,109 +284,106 @@ async function reapplySettings() {
   );
 }
 
-async function toggleSpoofing(isEnabled) {
-  if (isEnabled) {
+function toggleSpoofing(isEnabled) {
+  return enqueueRuleWork(async () => {
+    if (isEnabled) {
+      await chrome.declarativeNetRequest.updateDynamicRules({
+        addRules: [{
+          id: CORE_RULE_IDS.spoofHeaders,
+          priority: 1,
+          action: {
+            type: "modifyHeaders",
+            requestHeaders: [
+              {
+                header: "user-agent",
+                operation: "set",
+                value: SPOOF_PROFILE.userAgent,
+              },
+              { header: "referer", operation: "remove" },
+            ],
+          },
+          condition: { resourceTypes: ["main_frame", "sub_frame"], domainType: "thirdParty" },
+        }],
+        removeRuleIds: [CORE_RULE_IDS.spoofHeaders],
+      });
+      return;
+    }
+
     await chrome.declarativeNetRequest.updateDynamicRules({
-      addRules: [{
-        id: CORE_RULE_IDS.spoofHeaders,
-        priority: 1,
-        action: {
-          type: "modifyHeaders",
-          requestHeaders: [
-            {
-              header: "user-agent",
-              operation: "set",
-              value: SPOOF_PROFILE.userAgent,
-            },
-            { header: "referer", operation: "remove" },
-          ],
-        },
-        condition: { resourceTypes: ["main_frame", "sub_frame"], domainType: "thirdParty" },
-      }],
       removeRuleIds: [CORE_RULE_IDS.spoofHeaders],
     });
-    return;
-  }
-
-  await chrome.declarativeNetRequest.updateDynamicRules({
-    removeRuleIds: [CORE_RULE_IDS.spoofHeaders],
   });
 }
 
-chrome.runtime.onMessage.addListener((request, sender) => {
-  if (request.type === "LOG_EVENT") {
-    logEvent(request.severity, request.title, request.desc);
-  }
-
-  // Security: Only allow sensitive actions from internal extension pages (e.g. side panel)
-  const isInternal =
-    !sender.tab &&
-    sender.url &&
-    sender.url.startsWith(chrome.runtime.getURL(""));
-
-  if (isInternal) {
-    if (request.type === "TOGGLE_SHIELD") toggleKillSwitch(request.enabled);
-    if (request.type === "WIPE_CURRENT_TAB") nukeSite();
-  }
-});
-async function toggleKillSwitch(isEnabled, whitelist = [], blocklist = []) {
-  const existingRules = await chrome.declarativeNetRequest.getDynamicRules();
-  const removableIds = [];
-  for (let i = 0; i < existingRules.length; i++) {
-    const id = existingRules[i].id;
-    if (id === CORE_RULE_IDS.panicBlock || id >= BLOCKLIST_RULE_BASE) {
-      removableIds.push(id);
+function toggleKillSwitch(isEnabled, whitelist = [], blocklist = []) {
+  return enqueueRuleWork(async () => {
+    const existingRules = await chrome.declarativeNetRequest.getDynamicRules();
+    const removableIds = [];
+    for (let i = 0; i < existingRules.length; i++) {
+      const id = existingRules[i].id;
+      if (id === CORE_RULE_IDS.panicBlock || id >= BLOCKLIST_RULE_BASE) {
+        removableIds.push(id);
+      }
     }
-  }
-  const addRules = [];
+    const addRules = [];
 
-  if (isEnabled) {
-    addRules.push({
-      id: CORE_RULE_IDS.panicBlock,
-      priority: 1,
-      action: { type: "block" },
-      condition: {
-        resourceTypes: ["script", "xmlhttprequest", "sub_frame", "media"],
-        domainType: "thirdParty",
-        excludedInitiatorDomains: whitelist,
-      },
+    if (isEnabled) {
+      addRules.push({
+        id: CORE_RULE_IDS.panicBlock,
+        priority: 1,
+        action: { type: "block" },
+        condition: {
+          resourceTypes: ["script", "xmlhttprequest", "sub_frame", "media"],
+          domainType: "thirdParty",
+          excludedInitiatorDomains: whitelist,
+        },
+      });
+    }
+
+    blocklist.forEach((domain, index) => {
+      addRules.push({
+        id: BLOCKLIST_RULE_BASE + index,
+        priority: 2,
+        action: { type: "block" },
+        condition: {
+          requestDomains: [domain],
+          resourceTypes: [
+            "main_frame",
+            "sub_frame",
+            "script",
+            "xmlhttprequest",
+            "image",
+            "media",
+            "ping",
+          ],
+        },
+      });
     });
-  }
 
-  blocklist.forEach((domain, index) => {
-    addRules.push({
-      id: BLOCKLIST_RULE_BASE + index,
-      priority: 2,
-      action: { type: "block" },
-      condition: {
-        requestDomains: [domain],
-        resourceTypes: [
-          "main_frame",
-          "sub_frame",
-          "script",
-          "xmlhttprequest",
-          "image",
-          "media",
-          "ping",
-        ],
-      },
+    await chrome.declarativeNetRequest.updateDynamicRules({
+      removeRuleIds: removableIds,
+      addRules,
     });
-  });
-
-  await chrome.declarativeNetRequest.updateDynamicRules({
-    removeRuleIds: removableIds,
-    addRules,
   });
 }
 
 function nukeSite() {
   chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
     const currentTab = tabs[0];
-    if (!currentTab?.url) {
+    let origin;
+    let hostname;
+    try {
+      const parsed = new URL(currentTab?.url || "");
+      // chrome://, about:, edge:// etc. have no http(s) origin to clear.
+      if (!["http:", "https:", "ftp:"].includes(parsed.protocol)) {
+        return;
+      }
+      origin = parsed.origin;
+      hostname = parsed.hostname;
+    } catch (error) {
       return;
     }
 
-    const origin = new URL(currentTab.url).origin;
     chrome.browsingData.remove(
       { origins: [origin] },
       { cache: true, cookies: true, localStorage: true },
@@ -339,7 +392,7 @@ function nukeSite() {
           severity: "high",
           title: "Site Reset",
           desc: "Cleared local data.",
-          site: new URL(currentTab.url).hostname,
+          site: hostname,
         });
         chrome.tabs.reload(currentTab.id);
       },
@@ -349,12 +402,39 @@ function nukeSite() {
 
 function persistEvent(eventInput) {
   const event = normalizeEvent(eventInput);
-  chrome.storage.local.get({ logs: [] }, (data) => {
-    const logs = [event, ...data.logs].slice(0, MAX_LOGS);
-    chrome.storage.local.set({ logs }, () => {
-      updateActionBadge(logs);
-      chrome.runtime.sendMessage({ type: "UPDATE_UI" }).catch(() => {});
-      maybeNotify(event);
+  return enqueueStorageWork(async () => {
+    const { logs } = await chrome.storage.local.get({ logs: [] });
+    const next = [event, ...logs].slice(0, MAX_LOGS);
+    await chrome.storage.local.set({ logs: next });
+    updateActionBadge(next);
+    chrome.runtime.sendMessage({ type: "UPDATE_UI" }).catch(() => {});
+    maybeNotify(event);
+  });
+}
+
+async function clearLogs() {
+  return enqueueStorageWork(async () => {
+    await chrome.storage.local.set({ logs: [] });
+  });
+}
+
+async function trustSite(host) {
+  const normalized = normalizeDomain(host);
+  if (!normalized) {
+    return;
+  }
+  return enqueueStorageWork(async () => {
+    const { whitelist } = await chrome.storage.local.get({ whitelist: [] });
+    if (whitelist.includes(normalized)) {
+      return;
+    }
+    await chrome.storage.local.set({ whitelist: [...whitelist, normalized] });
+    persistEvent({
+      severity: "low",
+      title: "Site Trusted",
+      desc: `${normalized} added to the trusted sites.`,
+      site: normalized,
+      details: { kind: "trust-list-update", domain: normalized },
     });
   });
 }
@@ -402,30 +482,27 @@ async function addDomainToBlocklist(domain) {
     return { ok: false, error: "Invalid domain." };
   }
 
-  return new Promise((resolve) => {
-    chrome.storage.local.get({ blocklist: [] }, async ({ blocklist }) => {
-      if (blocklist.includes(normalized)) {
-        resolve({ ok: true, status: "exists", domain: normalized });
-        return;
-      }
+  return enqueueStorageWork(async () => {
+    const { blocklist } = await chrome.storage.local.get({ blocklist: [] });
+    if (blocklist.includes(normalized)) {
+      return { ok: true, status: "exists", domain: normalized };
+    }
 
-      const next = [...blocklist, normalized].sort();
-      chrome.storage.local.set({ blocklist: next }, async () => {
-        await toggleKillSwitchFromStorage();
-        persistEvent({
-          severity: "medium",
-          title: "Domain Blocked",
-          desc: `${normalized} added to the blocklist.`,
-          site: normalized,
-          details: {
-            kind: "blocklist-update",
-            domain: normalized,
-            source: "user-action",
-          },
-        });
-        resolve({ ok: true, status: "added", domain: normalized });
-      });
+    const next = [...blocklist, normalized].sort();
+    await chrome.storage.local.set({ blocklist: next });
+    await toggleKillSwitchFromStorage();
+    persistEvent({
+      severity: "medium",
+      title: "Domain Blocked",
+      desc: `${normalized} added to the blocklist.`,
+      site: normalized,
+      details: {
+        kind: "blocklist-update",
+        domain: normalized,
+        source: "user-action",
+      },
     });
+    return { ok: true, status: "added", domain: normalized };
   });
 }
 
@@ -435,31 +512,28 @@ async function removeDomainFromBlocklist(domain) {
     return { ok: false, error: "Invalid domain." };
   }
 
-  return new Promise((resolve) => {
-    chrome.storage.local.get({ blocklist: [] }, async ({ blocklist }) => {
-      if (!blocklist.includes(normalized)) {
-        resolve({ ok: true, status: "missing", domain: normalized });
-        return;
-      }
+  return enqueueStorageWork(async () => {
+    const { blocklist } = await chrome.storage.local.get({ blocklist: [] });
+    if (!blocklist.includes(normalized)) {
+      return { ok: true, status: "missing", domain: normalized };
+    }
 
-      const next = blocklist.filter((entry) => entry !== normalized);
-      chrome.storage.local.set({ blocklist: next }, async () => {
-        await toggleKillSwitchFromStorage();
-        persistEvent({
-          severity: "low",
-          title: "Domain Unblocked",
-          desc: `${normalized} removed from the blocklist.`,
-          site: normalized,
-          details: {
-            kind: "blocklist-update",
-            domain: normalized,
-            source: "user-action",
-            operation: "remove",
-          },
-        });
-        resolve({ ok: true, status: "removed", domain: normalized });
-      });
+    const next = blocklist.filter((entry) => entry !== normalized);
+    await chrome.storage.local.set({ blocklist: next });
+    await toggleKillSwitchFromStorage();
+    persistEvent({
+      severity: "low",
+      title: "Domain Unblocked",
+      desc: `${normalized} removed from the blocklist.`,
+      site: normalized,
+      details: {
+        kind: "blocklist-update",
+        domain: normalized,
+        source: "user-action",
+        operation: "remove",
+      },
     });
+    return { ok: true, status: "removed", domain: normalized };
   });
 }
 
@@ -473,54 +547,43 @@ async function addDomainsToBlocklist(domains) {
     return { ok: false, error: "No valid domains found." };
   }
 
-  return new Promise((resolve) => {
-    chrome.storage.local.get({ blocklist: [] }, async ({ blocklist }) => {
-      const existing = new Set(blocklist);
-      const added = normalized.filter((domain) => !existing.has(domain));
-      if (added.length === 0) {
-        resolve({ ok: true, status: "exists", added: [], total: blocklist.length });
-        return;
-      }
+  return enqueueStorageWork(async () => {
+    const { blocklist } = await chrome.storage.local.get({ blocklist: [] });
+    const existing = new Set(blocklist);
+    const added = normalized.filter((domain) => !existing.has(domain));
+    if (added.length === 0) {
+      return { ok: true, status: "exists", added: [], total: blocklist.length };
+    }
 
-      const next = [...blocklist, ...added].sort();
-      chrome.storage.local.set({ blocklist: next }, async () => {
-        await toggleKillSwitchFromStorage();
-        persistEvent({
-          severity: "medium",
-          title: "Bulk Blocklist Update",
-          desc: `Added ${added.length} domain${added.length === 1 ? "" : "s"} to the blocklist.`,
-          site: added[0],
-          details: {
-            kind: "blocklist-update",
-            domains: added,
-            source: "bulk-import",
-            operation: "add",
-          },
-        });
-        resolve({ ok: true, status: "added", added, total: next.length });
-      });
+    const next = [...blocklist, ...added].sort();
+    await chrome.storage.local.set({ blocklist: next });
+    await toggleKillSwitchFromStorage();
+    persistEvent({
+      severity: "medium",
+      title: "Bulk Blocklist Update",
+      desc: `Added ${added.length} domain${added.length === 1 ? "" : "s"} to the blocklist.`,
+      site: added[0],
+      details: {
+        kind: "blocklist-update",
+        domains: added,
+        source: "bulk-import",
+        operation: "add",
+      },
     });
+    return { ok: true, status: "added", added, total: next.length };
   });
 }
 
 async function toggleKillSwitchFromStorage() {
-  return new Promise((resolve) => {
-    chrome.storage.local.get(
-      { shieldEnabled: false, whitelist: [], blocklist: [] },
-      async ({ shieldEnabled, whitelist, blocklist }) => {
-        await toggleKillSwitch(shieldEnabled, whitelist, blocklist);
-        resolve();
-      },
-    );
-  });
+  const { shieldEnabled, whitelist, blocklist } = await chrome.storage.local.get(
+    { shieldEnabled: false, whitelist: [], blocklist: [] },
+  );
+  return toggleKillSwitch(shieldEnabled, whitelist, blocklist);
 }
 
 async function getStoredBlocklist() {
-  return new Promise((resolve) => {
-    chrome.storage.local.get({ blocklist: [] }, ({ blocklist }) => {
-      resolve(blocklist);
-    });
-  });
+  const { blocklist } = await chrome.storage.local.get({ blocklist: [] });
+  return blocklist;
 }
 
 function getSenderSite(sender) {
@@ -532,12 +595,32 @@ function getSenderSite(sender) {
 }
 
 function isCrossDomain(currentHost, targetHost) {
-  return Boolean(
-    currentHost &&
-      targetHost &&
-      targetHost !== currentHost &&
-      !targetHost.endsWith(`.${currentHost}`),
-  );
+  if (!currentHost || !targetHost) {
+    return false;
+  }
+
+  const normalize = (host) => host.toLowerCase().replace(/\.+$/, "");
+  const cur = normalize(currentHost);
+  const tgt = normalize(targetHost);
+
+  if (!cur || !tgt || cur === tgt) {
+    return false;
+  }
+
+  // Same site if either host is a subdomain of the other. The dot boundary
+  // keeps `bad-example.com` and `example.com.evil.com` cross-domain, while
+  // a subdomain fetching its parent (e.g. `checkout.example.com` ->
+  // `example.com`) is not an exfiltration signal. Sibling subdomains and
+  // multi-label TLDs (`foo.co.uk` vs `bar.co.uk`) still alert: distinguishing
+  // registrable domains needs a Public Suffix List, which is not bundled.
+  return !(tgt.endsWith(`.${cur}`) || cur.endsWith(`.${tgt}`));
+}
+
+// The preview is stored in the log and exported in audit reports, so
+// credential-shaped fields are redacted before anything is persisted.
+const SENSITIVE_FIELD = /(pass|pwd|secret|token|api[-_]?key|auth|session|cookie|credit|card|cvv|ssn|private)/i;
+function redactField(key, value) {
+  return SENSITIVE_FIELD.test(key) ? "[REDACTED]" : value;
 }
 
 function buildPayloadPreview(details) {
@@ -546,14 +629,22 @@ function buildPayloadPreview(details) {
   }
 
   if (details.requestBody.formData) {
-    return truncatePreview(JSON.stringify(details.requestBody.formData, null, 2));
+    const redacted = {};
+    for (const [key, values] of Object.entries(details.requestBody.formData)) {
+      redacted[key] = Array.isArray(values)
+        ? values.map((value) => redactField(key, value))
+        : redactField(key, values);
+    }
+    return truncatePreview(JSON.stringify(redacted, null, 2));
   }
 
   if (!Array.isArray(details.requestBody.raw)) {
     return "";
   }
 
-  const decoder = new TextDecoder();
+  // fatal:true makes invalid UTF-8 throw instead of silently producing
+  // replacement characters, so binary bodies hit the fallback below.
+  const decoder = new TextDecoder("utf-8", { fatal: true });
   for (const entry of details.requestBody.raw) {
     if (!entry.bytes) {
       continue;
@@ -562,7 +653,7 @@ function buildPayloadPreview(details) {
     try {
       const decoded = decoder.decode(entry.bytes);
       if (decoded) {
-        return truncatePreview(decoded);
+        return truncatePreview(redactSensitiveValues(decoded));
       }
     } catch (error) {
       return "<binary payload>";
@@ -572,8 +663,46 @@ function buildPayloadPreview(details) {
   return "";
 }
 
+// Best-effort redaction for raw bodies: JSON keys matching a sensitive
+// name get their value replaced; a key=value tail is masked when it
+// appears in a URL-encoded body. Non-sensitive text passes through.
+function redactSensitiveValues(text) {
+  if (/^\s*[\[{]/.test(text)) {
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === "object") {
+        return JSON.stringify(redactJsonValue(parsed));
+      }
+    } catch (error) {
+      // Not valid JSON; fall through to the URL-encoded pass.
+    }
+  }
+  return text.replace(
+    /([?&;]([^=&\s]+)=)[^&\s]+/g,
+    (match, prefix, key) => (SENSITIVE_FIELD.test(key) ? `${prefix}[REDACTED]` : match),
+  );
+}
+
+function redactJsonValue(value) {
+  if (Array.isArray(value)) {
+    return value.map(redactJsonValue);
+  }
+  if (value && typeof value === "object") {
+    const redacted = {};
+    for (const [key, child] of Object.entries(value)) {
+      redacted[key] = SENSITIVE_FIELD.test(key) ? "[REDACTED]" : redactJsonValue(child);
+    }
+    return redacted;
+  }
+  return value;
+}
+
 function truncatePreview(text) {
   return text.length > MAX_PREVIEW ? `${text.slice(0, MAX_PREVIEW)}...` : text;
+}
+
+function isInternalSender(sender) {
+  return Boolean(sender?.url && sender.url.startsWith(chrome.runtime.getURL("")) && !sender.tab);
 }
 
 function normalizeDomain(domain) {
