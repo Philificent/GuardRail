@@ -2,6 +2,9 @@ const logDiv = document.getElementById('log');
 const shieldToggle = document.getElementById('shieldToggle');
 const spoofToggle = document.getElementById('spoofToggle');
 const jsKillswitchToggle = document.getElementById('jsKillswitchToggle');
+const notificationsToggle = document.getElementById('notificationsToggle');
+const rulesDrawer = document.getElementById('rulesDrawer');
+const rulesList = document.getElementById('rulesList');
 const searchInput = document.getElementById('searchInput');
 const severityFilter = document.getElementById('severityFilter');
 const blocklistInput = document.getElementById('blocklistInput');
@@ -66,12 +69,14 @@ function render() {
     shieldEnabled: false,
     spoofEnabled: false,
     jsKillswitchEnabled: true,
+    notificationsEnabled: true,
     blocklist: [],
     spoofProfile: DEFAULT_SPOOF_PROFILE
   }, (data) => {
     shieldToggle.checked = data.shieldEnabled;
     spoofToggle.checked = data.spoofEnabled;
     jsKillswitchToggle.checked = data.jsKillswitchEnabled;
+    notificationsToggle.checked = data.notificationsEnabled;
     renderedLogs = data.logs;
     currentBlocklist = data.blocklist;
     spoofProfileCopy.textContent = formatSpoofProfile(data.spoofEnabled, data.spoofProfile);
@@ -214,6 +219,13 @@ jsKillswitchToggle.addEventListener('change', () => {
   chrome.runtime.sendMessage({type: "TOGGLE_JS_KILLSWITCH", enabled: jsKillswitchToggle.checked});
 });
 
+notificationsToggle.addEventListener('change', () => {
+  chrome.runtime.sendMessage({type: "TOGGLE_NOTIFICATIONS", enabled: notificationsToggle.checked});
+  setStatus(notificationsToggle.checked
+    ? 'OS notifications on.'
+    : 'Quiet mode: OS notifications off. Events still log and badge.', notificationsToggle.checked ? 'success' : 'warn');
+});
+
 // Tools
 document.getElementById('whitelistBtn').addEventListener('click', () => {
   chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
@@ -282,6 +294,69 @@ document.getElementById('manageBlocklistBtn').addEventListener('click', () => {
 
 document.getElementById('closeBlocklistBtn').addEventListener('click', () => {
   blocklistDrawer.hidden = true;
+});
+
+async function renderRules() {
+  rulesList.textContent = '';
+  const response = await chrome.runtime.sendMessage({ type: 'GET_DYNAMIC_RULES' });
+  if (!response?.ok || !Array.isArray(response.rules)) {
+    rulesList.appendChild(createSafeElement('div', { className: 'meta' }, 'Could not load active rules.'));
+    return;
+  }
+  if (response.rules.length === 0) {
+    rulesList.appendChild(createSafeElement('div', { className: 'meta' }, 'No active rules. Enable Panic Mode or Mask Identity, or add a domain to the blocklist.'));
+    return;
+  }
+  response.rules.forEach((rule) => {
+    const parts = [`#${rule.id} ${rule.action}`, `priority ${rule.priority}`];
+    if (rule.requestDomains?.length) parts.push(`domains: ${rule.requestDomains.join(', ')}`);
+    if (rule.resourceTypes?.length) parts.push(`types: ${rule.resourceTypes.join(', ')}`);
+    if (rule.domainType) parts.push(`${rule.domainType} only`);
+    if (rule.excludedInitiatorDomains?.length) parts.push(`exempt: ${rule.excludedInitiatorDomains.join(', ')}`);
+    if (rule.headers?.length) parts.push(rule.headers.join('; '));
+    rulesList.appendChild(
+      createSafeElement('div', { className: 'list-item' }, null, [
+        createSafeElement('span', {}, parts.join(' · ')),
+      ]),
+    );
+  });
+}
+
+document.getElementById('rulesBtn').addEventListener('click', () => {
+  rulesDrawer.hidden = false;
+  renderRules();
+});
+
+document.getElementById('closeRulesBtn').addEventListener('click', () => {
+  rulesDrawer.hidden = true;
+});
+
+document.getElementById('refreshRulesBtn').addEventListener('click', () => {
+  renderRules();
+});
+
+document.getElementById('blockCurrentSiteBtn').addEventListener('click', () => {
+  chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+    let host;
+    try {
+      host = new URL(tabs[0]?.url || '').hostname;
+    } catch (error) {
+      return;
+    }
+    if (!host) {
+      setStatus('No web page is open in the active tab.', 'warn');
+      return;
+    }
+    chrome.runtime.sendMessage({ type: 'ADD_BLOCKLIST_DOMAIN', domain: host }, (response) => {
+      if (!response?.ok) {
+        setStatus(response?.error || 'Unable to add current site to blocklist.', 'warn');
+        return;
+      }
+      setStatus(`${response.domain} added to the blocklist.`, 'success');
+      renderRules();
+      render();
+    });
+  });
 });
 // Drawer buttons render into blocklistManagerList, not #log, so they need
 // their own delegation — the #log handler below never sees them.

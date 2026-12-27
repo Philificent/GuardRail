@@ -67,6 +67,12 @@
     <input type="checkbox" id="jsKillswitchToggle">
   </div>
 
+  <div class="toggle-group">
+    <span>OS Notifications</span>
+    <input type="checkbox" id="notificationsToggle">
+  </div>
+  <div id="notificationsCopy" class="toggle-copy">High-severity alerts pop up as OS notifications. Turn off for quiet mode: events are still logged and shown on the toolbar badge.</div>
+
   <div class="blocklist-row">
     <input type="text" id="blocklistInput" placeholder="Add blocked domain">
     <button id="addBlocklistBtn" class="btn accent" style="width:auto; margin-bottom:0;">Block</button>
@@ -78,6 +84,20 @@
     <button id="whitelistBtn" class="btn secondary">Trust Site</button>
     <button id="clearBtn" class="btn secondary">Clear Log</button>
     <button id="exportBtn" class="btn secondary">Export Log</button>
+    <button id="rulesBtn" class="btn secondary">Active Rules</button>
+  </div>
+
+  <div id="rulesDrawer" class="drawer" hidden>
+    <div class="tool-row" style="margin-bottom:8px;">
+      <strong style="flex:1;">Active Rules</strong>
+      <button id="closeRulesBtn" class="btn secondary" style="width:auto; margin-bottom:0;">Close</button>
+    </div>
+    <div class="meta">Live declarativeNetRequest rules. Blocklist entries become rules automatically; the Panic Mode and Mask Identity rules appear when their toggles are on. Removing a domain from the blacklist removes its rule.</div>
+    <div id="rulesList" class="list"></div>
+    <div class="tool-row" style="margin-bottom:0;">
+      <button id="blockCurrentSiteBtn" class="btn accent">Block Current Site</button>
+      <button id="refreshRulesBtn" class="btn secondary">Refresh</button>
+    </div>
   </div>
 
   <div id="blocklistDrawer" class="drawer" hidden>

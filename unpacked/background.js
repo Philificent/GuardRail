@@ -231,6 +231,15 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     case "TOGGLE_JS_KILLSWITCH":
       chrome.storage.local.set({ jsKillswitchEnabled: Boolean(request.enabled) });
       return false;
+    case "TOGGLE_NOTIFICATIONS":
+      chrome.storage.local.set({ notificationsEnabled: Boolean(request.enabled) });
+      if (!request.enabled) {
+        clearGuardRailNotifications();
+      }
+      return false;
+    case "GET_DYNAMIC_RULES":
+      getDynamicRulesSummary().then((rules) => sendResponse({ ok: true, rules }));
+      return true;
     case "WIPE_CURRENT_TAB":
       nukeSite();
       return false;
@@ -453,8 +462,43 @@ function normalizeEvent(eventInput) {
   };
 }
 
-function maybeNotify(event) {
+async function clearGuardRailNotifications() {
+  try {
+    const ids = await chrome.notifications.getAll();
+    for (const id of Object.keys(ids)) {
+      if (id.startsWith("guardrail:")) {
+        await chrome.notifications.clear(id);
+      }
+    }
+  } catch (error) {
+    // Notifications API unavailable; nothing to clear.
+  }
+}
+
+async function getDynamicRulesSummary() {
+  const rules = await chrome.declarativeNetRequest.getDynamicRules();
+  return rules.map((rule) => ({
+    id: rule.id,
+    action: rule.action?.type || "unknown",
+    priority: rule.priority ?? 1,
+    requestDomains: rule.condition?.requestDomains || [],
+    resourceTypes: rule.condition?.resourceTypes || [],
+    domainType: rule.condition?.domainType || null,
+    excludedInitiatorDomains: rule.condition?.excludedInitiatorDomains || [],
+    headers: (rule.action?.requestHeaders || []).map((h) => `${h.header}: ${h.operation}`),
+  }));
+}
+
+async function maybeNotify(event) {
   if (event.severity !== "high") {
+    return;
+  }
+
+  // Quiet mode: log and badge only, no OS notification. The check reads
+  // storage each time so a toggle takes effect immediately, even for
+  // events already queued in the serialized log writer.
+  const { notificationsEnabled } = await chrome.storage.local.get({ notificationsEnabled: true });
+  if (!notificationsEnabled) {
     return;
   }
 
@@ -702,7 +746,18 @@ function truncatePreview(text) {
 }
 
 function isInternalSender(sender) {
-  return Boolean(sender?.url && sender.url.startsWith(chrome.runtime.getURL("")) && !sender.tab);
+  if (!sender?.url || !sender.url.startsWith(chrome.runtime.getURL(""))) {
+    return false;
+  }
+  // sender.id, when present, must be this extension's own id. A message
+  // from a content script carries the extension id too, but its URL is the
+  // web page it runs on, not a chrome-extension:// URL, so the prefix
+  // check above already excludes it. sender.tab is deliberately NOT
+  // consulted: extension pages loaded in a normal tab (e.g. the side
+  // panel opened via chrome://extensions or a direct URL) legitimately
+  // carry a tab object, and rejecting them silently dropped every panel
+  // action.
+  return !sender.id || sender.id === chrome.runtime.id;
 }
 
 function normalizeDomain(domain) {
